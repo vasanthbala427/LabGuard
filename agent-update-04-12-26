@@ -1,0 +1,304 @@
+param(
+    [Parameter(Mandatory=$true)][string]$ServerUrl,
+    [string]$LabName = "",
+    [string]$RowLabel = "",
+    [int]$SeatNumber = 0,
+    [string]$Token = "LabGuardGrid-Secret-2026"
+)
+
+# Normalize ServerUrl (auto-prepend http:// if omitted, strip trailing slash)
+$ServerUrl = $ServerUrl.Trim().TrimEnd("/")
+if ($ServerUrl -notmatch "^https?://") {
+    $ServerUrl = "http://$ServerUrl"
+}
+
+# Bypass Windows / campus proxy for direct LAN communication
+[System.Net.WebRequest]::DefaultWebProxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+
+$LogDir  = "C:\LabGuardGrid"
+$LogFile = Join-Path $LogDir "agent.log"
+if (-not (Test-Path $LogDir)) {
+    New-Item -Path $LogDir -ItemType Directory -Force | Out-Null
+}
+
+function Write-Log([string]$msg) {
+    try {
+        if ((Test-Path $LogFile) -and ((Get-Item $LogFile).Length -gt 2MB)) {
+            Get-Content $LogFile -Tail 200 | Set-Content $LogFile -ErrorAction SilentlyContinue
+        }
+        $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        Add-Content -Path $LogFile -Value "[$ts] $msg" -ErrorAction SilentlyContinue
+    } catch {}
+}
+
+# Accurate cross-session idle time (works from SYSTEM / Session 0)
+$script:NoUserSince = $null
+
+function Get-RealIdleMinutes {
+    $quserOut = & quser.exe 2>$null
+    if (-not $quserOut -or $quserOut.Count -lt 2) {
+        if (-not $script:NoUserSince) { $script:NoUserSince = Get-Date }
+        return [int][math]::Floor(((Get-Date) - $script:NoUserSince).TotalMinutes)
+    }
+
+    $activeIdles = @()
+    foreach ($line in ($quserOut | Select-Object -Skip 1)) {
+        if ($line -match "\sActive\s+(\S+)\s+") {
+            $idleStr = $matches[1].Trim()
+            if ($idleStr -eq "." -or $idleStr -eq "none") {
+                $activeIdles += 0
+            } elseif ($idleStr -match "^(\d+)\+(\d+):(\d+)$") {
+                $activeIdles += ([int]$matches[1] * 1440) + ([int]$matches[2] * 60) + [int]$matches[3]
+            } elseif ($idleStr -match "^(\d+):(\d+)$") {
+                $activeIdles += ([int]$matches[1] * 60) + [int]$matches[2]
+            } elseif ($idleStr -match "^\d+$") {
+                $activeIdles += [int]$idleStr
+            }
+        }
+    }
+
+    if ($activeIdles.Count -gt 0) {
+        $script:NoUserSince = $null
+        return ($activeIdles | Measure-Object -Minimum).Minimum
+    }
+
+    if (-not $script:NoUserSince) { $script:NoUserSince = Get-Date }
+    return [int][math]::Floor(((Get-Date) - $script:NoUserSince).TotalMinutes)
+}
+
+function Convert-IpToUint32([string]$ip) {
+    $bytes = ([System.Net.IPAddress]::Parse($ip)).GetAddressBytes()
+    [Array]::Reverse($bytes)
+    return [BitConverter]::ToUInt32($bytes, 0)
+}
+
+function Convert-Uint32ToIp([uint32]$num) {
+    $bytes = [BitConverter]::GetBytes($num)
+    [Array]::Reverse($bytes)
+    return ([System.Net.IPAddress]::new($bytes)).IPAddressToString
+}
+
+function Get-NetInfo {
+    $cfg = Get-NetIPConfiguration -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPv4DefaultGateway -ne $null -and $_.IPv4Address -ne $null } |
+        Select-Object -First 1
+    if ($cfg) {
+        return @{
+            IP  = $cfg.IPv4Address[0].IPAddress
+            MAC = $cfg.NetAdapter.MacAddress
+        }
+    }
+    $ipObj = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } |
+        Select-Object -First 1
+    $ip  = if ($ipObj) { $ipObj.IPAddress } else { "0.0.0.0" }
+    $mac = if ($ipObj) {
+        (Get-NetAdapter -InterfaceIndex $ipObj.InterfaceIndex -ErrorAction SilentlyContinue).MacAddress
+    } else { "" }
+    return @{ IP = $ip; MAC = $mac }
+}
+
+function Get-LastShutdownTime {
+    try {
+        $ev = Get-WinEvent -FilterHashtable @{ LogName = "System"; Id = 1074, 6006 } -MaxEvents 1 -ErrorAction Stop
+        return $ev.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+    } catch {
+        return ""
+    }
+}
+
+function Get-InternetBlocked {
+    return [bool](Get-NetFirewallRule -DisplayName "LabGuard-Block-WebAndProxy-TCP" -ErrorAction SilentlyContinue)
+}
+
+function Sync-InternetPolicy([bool]$shouldBlock) {
+    $isBlocked = Get-InternetBlocked
+    if ($shouldBlock -and -not $isBlocked) {
+        try {
+            Remove-NetFirewallRule -DisplayName "LabGuard-*" -ErrorAction SilentlyContinue
+            Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -ErrorAction SilentlyContinue
+
+            $serverHost = ([System.Uri]$ServerUrl).Host
+            $serverIp = try {
+                ([System.Net.Dns]::GetHostAddresses($serverHost) |
+                    Where-Object { $_.AddressFamily -eq "InterNetwork" } |
+                    Select-Object -First 1).IPAddressToString
+            } catch { $serverHost }
+
+            $ipNum     = Convert-IpToUint32 $serverIp
+            $lowEnd    = Convert-Uint32ToIp ($ipNum - 1)
+            $highStart = Convert-Uint32ToIp ($ipNum + 1)
+            $allExceptServer = @("0.0.0.1-$lowEnd", "$highStart-255.255.255.254")
+
+            New-NetFirewallRule -DisplayName "LabGuard-Block-WebAndProxy-TCP" `
+                -Direction Outbound -Action Block `
+                -RemoteAddress $allExceptServer -Profile Any | Out-Null
+
+            New-NetFirewallRule -DisplayName "LabGuard-Block-IPv6" `
+                -Direction Outbound -Action Block `
+                -RemoteAddress "2000::/3" -Profile Any | Out-Null
+
+            Write-Log "Internet BLOCKED via targeted Windows Firewall rules (server $serverIp excluded)."
+        } catch {
+            Write-Log "Internet policy block error: $($_.Exception.Message)"
+        }
+    } elseif (-not $shouldBlock -and $isBlocked) {
+        Remove-NetFirewallRule -DisplayName "LabGuard-*" -ErrorAction SilentlyContinue
+        Write-Log "Internet ALLOWED (targeted LabGuard rules removed)."
+    }
+}
+
+function Set-UsbBlocked([bool]$block) {
+    try {
+        $val = if ($block) { 4 } else { 3 }
+        Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\USBSTOR" -Name "Start" -Value $val -ErrorAction Stop
+
+        # Target ONLY USB Mass Storage devices (never keyboards, mice, or hubs)
+        $usbStorageDevices = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
+            $_.Service -eq "USBSTOR" -or $_.InstanceId -like "USBSTOR\*"
+        }
+
+        if ($block) {
+            foreach ($dev in $usbStorageDevices) {
+                Disable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+            }
+            Write-Log "USB storage BLOCKED (registry + $($usbStorageDevices.Count) active device(s) disconnected)."
+        } else {
+            foreach ($dev in $usbStorageDevices) {
+                Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+            }
+            Start-Process -FilePath "pnputil.exe" -ArgumentList "/scan-devices" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+            Write-Log "USB storage ALLOWED (registry + PnP rescan triggered)."
+        }
+    } catch {
+        Write-Log "USB policy error: $($_.Exception.Message)"
+    }
+}
+
+function Get-UsbBlocked {
+    try {
+        return ((Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\USBSTOR" -Name "Start" -ErrorAction Stop).Start -eq 4)
+    } catch {
+        return $false
+    }
+}
+
+$CachedShutdownTime = Get-LastShutdownTime
+$LastDailyTriggered = ""
+$LastUserSeen       = ""
+$LastLoginStamp     = ""
+
+Write-Log "Agent started -> $ServerUrl (Host='$env:COMPUTERNAME', Lab='$LabName', Seat='$RowLabel$SeatNumber')"
+
+while ($true) {
+    try {
+        $cs   = Get-CimInstance Win32_ComputerSystem
+        $os   = Get-CimInstance Win32_OperatingSystem
+        $bios = Get-CimInstance Win32_BIOS
+        $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+        $net  = Get-NetInfo
+
+        $ramTotal = [math]::Round($os.TotalVisibleMemorySize / 1MB, 2)
+        $ramFree  = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
+        $ramUsed  = [math]::Round($ramTotal - $ramFree, 2)
+        $ramPct   = if ($ramTotal -gt 0) { [int][math]::Round(($ramUsed / $ramTotal) * 100) } else { 0 }
+
+        $diskTotal = if ($disk) { [math]::Round($disk.Size / 1GB, 2) } else { 0 }
+        $diskFree  = if ($disk) { [math]::Round($disk.FreeSpace / 1GB, 2) } else { 0 }
+        $diskUsed  = [math]::Round($diskTotal - $diskFree, 2)
+        $diskPct   = if ($diskTotal -gt 0) { [int][math]::Round(($diskUsed / $diskTotal) * 100) } else { 0 }
+
+        $kb    = if (Get-CimInstance Win32_Keyboard -ErrorAction SilentlyContinue) { "Yes" } else { "No" }
+        $mouse = if (Get-CimInstance Win32_PointingDevice -ErrorAction SilentlyContinue) { "Yes" } else { "No" }
+
+        $currentUser = if ($cs.UserName) { $cs.UserName } else { "" }
+        if ($currentUser -and $currentUser -ne $LastUserSeen) {
+            $LastUserSeen   = $currentUser
+            $LastLoginStamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        }
+
+        $idleMin = try { Get-RealIdleMinutes } catch { 0 }
+
+        $payload = @{
+            hostname         = $env:COMPUTERNAME
+            lab_name         = $LabName
+            row_label        = $RowLabel
+            seat_number      = $SeatNumber
+            serial_number    = ($bios.SerialNumber | Out-String).Trim()
+            last_ip          = $net.IP
+            mac_address      = $net.MAC
+            ad_domain        = $cs.Domain
+            last_user        = $currentUser
+            last_login_time  = $LastLoginStamp
+            last_boot_time   = $os.LastBootUpTime.ToString("yyyy-MM-dd HH:mm:ss")
+            last_shutdown    = $CachedShutdownTime
+            active_session   = [bool]$currentUser
+            usb_keyboard     = $kb
+            usb_mouse        = $mouse
+            usb_blocked      = Get-UsbBlocked
+            internet_blocked = Get-InternetBlocked
+            idle_minutes     = $idleMin
+            ram_used_gb      = $ramUsed
+            ram_total_gb     = $ramTotal
+            ram_percent      = $ramPct
+            disk_used_gb     = $diskUsed
+            disk_total_gb    = $diskTotal
+            disk_percent     = $diskPct
+        }
+
+        $body = $payload | ConvertTo-Json -Compress
+        $wc = New-Object System.Net.WebClient
+        $wc.Proxy = $null
+        $wc.Encoding = [System.Text.Encoding]::UTF8
+        $wc.Headers.Add("Content-Type", "application/json")
+        $wc.Headers.Add("X-Agent-Token", $Token)
+        $rawResp = $wc.UploadString("$ServerUrl/api/agent/heartbeat", "POST", $body)
+        $resp = $rawResp | ConvertFrom-Json
+
+        if ($resp.policy) {
+            Sync-InternetPolicy ([bool]$resp.policy.internet_blocked)
+
+            if ([bool]$resp.policy.idle_shutdown_enabled) {
+                $limit = if ($resp.policy.idle_shutdown_minutes) { [int]$resp.policy.idle_shutdown_minutes } else { 60 }
+                if ($idleMin -ge $limit) {
+                    Write-Log "Idle limit reached ($idleMin >= $limit min). Shutting down."
+                    Stop-Computer -Force
+                }
+            }
+
+            if ([bool]$resp.policy.daily_shutdown_enabled -and $resp.policy.daily_shutdown_time) {
+                $nowHHmm = (Get-Date).ToString("HH:mm")
+                $todayKey = (Get-Date).ToString("yyyy-MM-dd")
+                if ($nowHHmm -eq $resp.policy.daily_shutdown_time -and $LastDailyTriggered -ne $todayKey) {
+                    $LastDailyTriggered = $todayKey
+                    Write-Log "Daily scheduled shutdown ($nowHHmm) triggered."
+                    Stop-Computer -Force
+                }
+            }
+        }
+
+        if ($resp.command) {
+            switch ($resp.command) {
+                "usb_block"   { Set-UsbBlocked $true }
+                "usb_unblock" { Set-UsbBlocked $false }
+                "restart"     { Write-Log "Executing remote restart"; Restart-Computer -Force }
+                "shutdown"    { Write-Log "Executing remote shutdown"; Stop-Computer -Force }
+            }
+        }
+    } catch {
+        Write-Log "Heartbeat error: $($_.Exception.Message)"
+    }
+
+    Start-Sleep -Seconds 4
+}
+
+
+
+
+
+
+Stop-ScheduledTask -TaskName "LabGuardGridAgent" -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like "*LabGuardGrid*" } | Invoke-CimMethod -MethodName Terminate
+Start-ScheduledTask -TaskName "LabGuardGridAgent"
+Start-Sleep -Seconds 5
+Get-Content "C:\LabGuardGrid\agent.log" -Tail 5
