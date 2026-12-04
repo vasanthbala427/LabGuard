@@ -1,0 +1,20 @@
+Write-Host "===== IP CONFIGURATION ====="
+Get-NetIPConfiguration
+
+Write-Host "===== NETWORK PROFILE ====="
+Get-NetConnectionProfile
+
+Write-Host "===== FIREWALL PROFILE ====="
+Get-NetFirewallProfile |
+    Format-Table Name, Enabled, DefaultOutboundAction
+
+Write-Host "===== LABGUARD SERVER CONNECTION ====="
+Test-NetConnection 10.1.66.13 -Port 8080
+
+
+
+Test-NetConnection 10.1.66.13 -Port 8080
+
+
+
+
